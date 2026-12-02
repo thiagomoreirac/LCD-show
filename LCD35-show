@@ -1,157 +1,338 @@
 #!/bin/bash
 
-sudo ./system_backup.sh
+usage() {
+    printf '%s\n' \
+        'Usage: LCD35-show [--rotate 0|90|180|270] [--swapxy] [--invx] [--invy] [--dry-run]' \
+        '       LCD35-show --restore' \
+        '       LCD35-show --help' \
+        'Default: rotation 90, stock piscreen touch orientation.' \
+        'Touch flags: toggle the stock X/Y swap, invert X, or invert Y.' \
+        'Dry-run prints the proposed config without writing firmware or backup files.'
+}
 
-if [ -f /etc/X11/xorg.conf.d/40-libinput.conf ]; then
-sudo rm -rf /etc/X11/xorg.conf.d/40-libinput.conf
-fi
-if [ ! -d /etc/X11/xorg.conf.d ]; then
-sudo mkdir -p /etc/X11/xorg.conf.d
-fi
-sudo cp ./usr/tft35a-overlay.dtb /boot/overlays/
-sudo cp ./usr/tft35a-overlay.dtb /boot/overlays/tft35a.dtbo
-#root_dev=`grep -oPr "root=[^\s]*" /boot/cmdline.txt | awk -F= '{printf $NF}'`
-#if test "$root_dev" = "/dev/mmcblk0p7";then
-#sudo cp -rf ./boot/config-noobs-nomal.txt ./boot/config.txt.bak
-#else
-#sudo cp -rf ./boot/config-nomal.txt ./boot/config.txt.bak
-#sudo echo "hdmi_force_hotplug=1" >> ./boot/config.txt.bak
-#fi
+fail() {
+    printf 'LCD35-show: %s\n' "$*" >&2
+    exit 1
+}
 
-source ./system_config.sh
-#sudo sed -i -e 's/dtoverlay=vc4-kms-v3d/#dtoverlay=vc4-kms-v3d/' ./boot/config.txt.bak
-sudo echo "hdmi_force_hotplug=1" >> ./boot/config.txt.bak
-sudo echo "dtparam=i2c_arm=on" >> ./boot/config.txt.bak
-sudo echo "dtparam=spi=on" >> ./boot/config.txt.bak
-sudo echo "enable_uart=1" >> ./boot/config.txt.bak
-sudo echo "dtoverlay=tft35a:rotate=90" >> ./boot/config.txt.bak
-sudo echo "hdmi_group=2" >> ./boot/config.txt.bak
-sudo echo "hdmi_mode=1" >> ./boot/config.txt.bak
-sudo echo "hdmi_mode=87" >> ./boot/config.txt.bak
-sudo echo "hdmi_cvt 480 320 60 6 0 0 0" >> ./boot/config.txt.bak
-sudo echo "hdmi_drive=2" >> ./boot/config.txt.bak
-sudo cp -rf ./boot/config.txt.bak /boot/config.txt
+render_config() {
+    LC_ALL=C awk -v firmware="$1" -v overlay="$2" '
+        function error(message) {
+            print "LCD35-show: " message > "/dev/stderr"
+            exit 1
+        }
+        function directive(line) {
+            sub(/#.*/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            gsub(/[[:space:]]*=[[:space:]]*/, "=", line)
+            return line
+        }
+        function panel(line) {
+            return line ~ /^dtoverlay=(tft35a|piscreen)([,:[:space:]]|$)/
+        }
+        function panel_params(line,    parts, n, j, count) {
+            sub(/^dtparam=/, "", line)
+            n = split(line, parts, ",")
+            for (j = 1; j <= n; j++) {
+                if (parts[j] ~ /^[[:space:]]*(drm|rotate|invx|invy|swapxy|speed|fps|debug|xohms|txbuflen|bgr)(=|[[:space:]]*$)/)
+                    count++
+            }
+            if (count && count != n)
+                error("split mixed LCD35 and non-LCD35 dtparams into separate lines before installing")
+            return count
+        }
+        function spi(line,    parts, n, j, value) {
+            if (line !~ /^dtparam=/) return ""
+            sub(/^dtparam=/, "", line)
+            n = split(line, parts, ",")
+            for (j = 1; j <= n; j++) {
+                sub(/^[[:space:]]+/, "", parts[j])
+                sub(/[[:space:]]+$/, "", parts[j])
+                if (parts[j] ~ /^spi(=|$)/) value = parts[j]
+            }
+            return value
+        }
+        function inspect_include(line, depth,    path, entry, result) {
+            if (depth > 16) error("firmware includes are nested too deeply")
+            sub(/^include[[:space:]]+/, "", line)
+            if (line ~ /^\// || line ~ /(^|\/)\.\.(\/|$)/)
+                error("expected a boot-relative firmware include: " line)
+            path = firmware "/" line
+            if (active_include[path]) error("recursive firmware include " path)
+            active_include[path] = 1
+            while ((result = (getline entry < path)) > 0) {
+                entry = directive(entry)
+                if (panel(entry)) error("move the LCD35 overlay out of " path " before installing")
+                if (entry ~ /^include[[:space:]]/) inspect_include(entry, depth + 1)
+            }
+            if (result < 0) error("cannot read firmware include " path)
+            close(path)
+            delete active_include[path]
+        }
+        function legacy(i) {
+            # Only remove the old installer stanza when its full signature is present.
+            return cfg[i] == "hdmi_force_hotplug=1" &&
+                cfg[i+1] == "dtparam=i2c_arm=on" &&
+                cfg[i+2] == "dtparam=spi=on" &&
+                cfg[i+3] == "enable_uart=1" &&
+                cfg[i+4] ~ /^dtoverlay=tft35a[,:]rotate=(0|90|180|270)$/ &&
+                cfg[i+5] == "hdmi_group=2" && cfg[i+6] == "hdmi_mode=1" &&
+                cfg[i+7] == "hdmi_mode=87" &&
+                cfg[i+8] ~ /^hdmi_cvt (480 320|320 480) 60 6 0 0 0$/ &&
+                cfg[i+9] == "hdmi_drive=2"
+        }
+        {
+            raw[NR] = $0
+            cfg[NR] = directive($0)
+        }
+        END {
+            global = 1
+            for (i = 1; i <= NR; i++) {
+                line = cfg[i]
+                marker = raw[i]
+                sub(/\r$/, "", marker)
+                if (marker == "# BEGIN LCD35-show") {
+                    if (owned) error("nested LCD35-show block")
+                    owned = 1
+                    continue
+                }
+                if (marker == "# END LCD35-show") {
+                    if (!owned) error("unmatched LCD35-show end marker")
+                    owned = 0
+                    continue
+                }
+                if (owned) {
+                    if (line != "dtparam=spi=on" && !panel(line))
+                        error("unexpected content in LCD35-show block; move it outside the block")
+                    continue
+                }
+                if (legacy(i)) {
+                    i += 9
+                    lcd_scope = 0
+                    continue
+                }
+                if (line ~ /^\[/) global = (line == "[all]")
+                if (line ~ /^include[[:space:]]/) {
+                    inspect_include(line, 1)
+                    # The include may change SPI or conditional state.
+                    global = spi_on = 0
+                    lcd_scope = 0
+                }
+                if (line ~ /^dtoverlay=/) lcd_scope = panel(line)
+                if (panel(line)) continue
+                if (lcd_scope && line ~ /^dtparam=/ && panel_params(line)) continue
+                value = spi(line)
+                if (value != "") spi_on = global && (value == "spi=on" || value == "spi")
+                print raw[i]
+            }
+            if (owned) error("unterminated LCD35-show block")
+            if (!global) print "[all]"
+            print "# BEGIN LCD35-show"
+            if (!spi_on) print "dtparam=spi=on"
+            print overlay
+            print "# END LCD35-show"
+        }
+    ' "$3"
+}
 
-sudo cp -rf ./usr/99-calibration.conf-35-90  /etc/X11/xorg.conf.d/99-calibration.conf
-if [[ "$deb_version" < "12.1" ]]; then
-sudo cp -rf ./usr/99-fbturbo.conf  /usr/share/X11/xorg.conf.d/99-fbturbo.conf
-fi
+# Production uses fixed paths. Tests source this file and call main with fixtures.
+main() (
+    set -eu
+    local firmware=$1 os_release=$2 os_issue=$3 model_file=$4 require_root=$5
+    shift 5
+    local rotation=90 rotation_set=0 dry_run=0 restore=0 help=0
+    local swapxy=off invx=off invy=off
+    while (( $# )); do
+        case $1 in
+            --rotate)
+                (( $# >= 2 && !rotation_set )) || fail 'Specify --rotate once with an angle.'
+                case $2 in
+                    0|90|180|270) rotation=$2 ;;
+                    *) fail 'Rotation must be 0, 90, 180, or 270.' ;;
+                esac
+                rotation_set=1
+                shift
+                ;;
+            --swapxy) swapxy=on ;;
+            --invx) invx=on ;;
+            --invy) invy=on ;;
+            --dry-run) dry_run=1 ;;
+            --restore) restore=1 ;;
+            --help) help=1 ;;
+            *) fail "Unknown argument: $1 (see --help)." ;;
+        esac
+        shift
+    done
+    if (( restore )) && { (( dry_run || rotation_set || help )) ||
+        [[ $swapxy == on || $invx == on || $invy == on ]]; }; then
+        fail '--restore must be used on its own.'
+    fi
+    if (( help )); then usage; exit 0; fi
 
-if [[ "$deb_version" = "13.1" ]] || [[ "$deb_version" > "13.1" ]]; then
-sudo cp -rf ./usr/99-fbturbo-fbcp.conf  /usr/share/X11/xorg.conf.d/99-fbturbo.~
-sudo cp -rf ./etc/.bash_profile /home/$username/
+    local tool
+    for tool in awk cat cmp cp flock grep mkdir mktemp mv rm rmdir tr; do
+        command -v "$tool" >/dev/null || fail "Required command not found: $tool."
+    done
+    if (( require_root && !dry_run && EUID != 0 )); then
+        fail 'Run with sudo to change the firmware configuration.'
+    fi
+    if (( require_root && !dry_run )) && [[ -t 0 && -t 1 ]]; then
+        command -v reboot >/dev/null || fail 'Required command not found: reboot.'
+    fi
+    local model
+    [[ -r $model_file ]] || fail 'Raspberry Pi 3 required (device-tree model not found).'
+    model=$(tr -d '\000' < "$model_file")
+    case $model in
+        'Raspberry Pi 3 Model A+'|'Raspberry Pi 3 Model B'|'Raspberry Pi 3 Model B+'|\
+        'Raspberry Pi 3 Model A+ Rev '*|'Raspberry Pi 3 Model B Rev '*|'Raspberry Pi 3 Model B+ Rev '*) ;;
+        *) fail "Raspberry Pi 3 required; found: $model." ;;
+    esac
+    if ! grep -Eq '^Raspberry Pi reference' "$os_issue" ||
+        ! grep -Eq '^ID=(raspbian|debian|"raspbian"|"debian")$' "$os_release" ||
+        ! grep -Eq '^VERSION_CODENAME=(trixie|"trixie")$' "$os_release"; then
+        fail 'Raspberry Pi OS Trixie (32-bit or 64-bit) is required.'
+    fi
 
-#sudo cp -rf ./etc/rc_x11.local /etc/rc.local
-fi
+    local config=$firmware/config.txt state=$firmware/.lcd35-show
+    [[ -f $config && ! -L $config && -r $config ]] || fail "Expected a readable regular file at $config."
+    if (( !restore )); then
+        [[ -s $firmware/overlays/piscreen.dtbo && -r $firmware/overlays/piscreen.dtbo ]] ||
+            fail "Stock piscreen overlay not found in $firmware/overlays."
+    fi
+    if (( !dry_run )); then
+        [[ -w $config && -w $firmware ]] || fail "Firmware configuration is not writable: $config."
+    fi
 
-#if test "$root_dev" = "/dev/mmcblk0p7";then
-#sudo cp ./usr/cmdline.txt-noobs /boot/cmdline.txt
-#else
-#sudo cp ./usr/cmdline.txt /boot/
-#fi
-if [[ "$deb_version" < "13.1" ]]; then
-sudo cp ./usr/inittab /etc/
-fi
-#sudo cp ./boot/config-35.txt /boot/config.txt
-sudo touch ./.have_installed
-echo "gpio:resistance:35:90:480:320" > ./.have_installed
+    local lock
+    exec {lock}< "$firmware"
+    if (( dry_run )); then
+        flock -sn "$lock" || fail 'Another LCD35-show operation is in progress.'
+    else
+        flock -xn "$lock" || fail 'Another LCD35-show operation is in progress.'
+    fi
 
-if [[ "$deb_version" < "13.1" ]]; then
-if [[ "$deb_version" < "12.10" ]]; then
-sudo apt-get update
-fi
-#FBCP install
-wget --spider -q -o /dev/null --tries=1 -T 10 https://cmake.org/
-if [ $? -eq 0 ]; then
-#sudo apt-get update
-sudo apt-get install cmake libraspberrypi-dev -y 2> error_output.txt
-result=`cat ./error_output.txt`
-echo -e "\033[31m$result\033[0m"
-grep -q "^E:" ./error_output.txt
-type cmake > /dev/null 2>&1
-if [ $? -eq 0 ]; then
-sudo rm -rf rpi-fbcp
-wget --spider -q -o /dev/null --tries=1 -T 10 https://github.com
-if [ $? -eq 0 ]; then
-sudo git clone https://github.com/tasanakorn/rpi-fbcp
-if [ $? -ne 0 ]; then
-echo "download fbcp failed, copy native fbcp!!!"
-sudo cp -r ./usr/rpi-fbcp .
-fi
-else
-echo "bad network, copy native fbcp!!!"
-sudo cp -r ./usr/rpi-fbcp .
-fi
-sudo mkdir ./rpi-fbcp/build
-cd ./rpi-fbcp/build/
-sudo cmake ..
-sudo make
-sudo install fbcp /usr/local/bin/fbcp
-cd - > /dev/null
-type fbcp > /dev/null 2>&1
-if [ $? -eq 0 ]; then
-if [[ "$deb_version" < "12.1" ]]; then
-sudo cp -rf ./usr/99-fbturbo-fbcp.conf  /usr/share/X11/xorg.conf.d/99-fbturbo.conf
-fi
-sudo cp -rf ./etc/rc.local /etc/rc.local
-fi
-else
-echo "install cmake error!!!!"
-fi
-else
-echo "bad network, can't install cmake!!!"
-fi
-fi
+    local overlay="dtoverlay=piscreen,drm,rotate=$rotation"
+    if [[ $swapxy == on ]]; then overlay+=,swapxy; fi
+    if [[ $invx == on ]]; then overlay+=,invx; fi
+    if [[ $invy == on ]]; then overlay+=,invy; fi
+    local work action='' candidate
+    if (( dry_run )); then
+        work=$(mktemp -d)
+    else
+        umask 077
+        work=$(mktemp -d "$firmware/.lcd35-show.XXXXXXXX")
+    fi
+    candidate=$work/config.txt
+    # Called by the EXIT trap.
+    # shellcheck disable=SC2317
+    cleanup() {
+        local status=$?
+        trap - EXIT
+        if [[ -e $candidate ]]; then
+            # The config rename is the commit point; undo staged state if it did not happen.
+            case $action in
+                install)
+                    if [[ ! -d $work/backup ]]; then mv -T -- "$state" "$work/backup" || exit 1; fi ;;
+                update)
+                    mv -fT -- "$work/old-parameters" "$state/parameters" || exit 1 ;;
+                restore)
+                    if [[ -d $work/backup ]]; then mv -T -- "$work/backup" "$state" || exit 1; fi ;;
+            esac
+        fi
+        rm -f -- "$candidate" "$work/before" "$work/validated" "$work/parameters" "$work/old-parameters" ||
+            exit 1
+        if [[ -d $work/backup ]]; then
+            rm -f -- "$work/backup/config.txt" "$work/backup/parameters" && rmdir -- "$work/backup" ||
+                exit 1
+        fi
+        rmdir -- "$work" || exit 1
+        if (( status != 0 )); then
+            printf 'LCD35-show: operation failed; review the error above before rebooting.\n' >&2
+        fi
+        exit "$status"
+    }
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
 
-#evdev install
-#nodeplatform=`uname -n`
-#kernel=`uname -r`
-version=`uname -v`
-#if test "$nodeplatform" = "raspberrypi";then
-#echo "this is raspberrypi kernel"
-input_result=0
-version=${version##*(}
-version=${version%%-*} 
-echo $version
-if test $version -lt 2017;then
-echo "reboot"
-else
-echo "need to update touch configuration"
-wget --spider -q -o /dev/null --tries=1 -T 10 http://mirrors.zju.edu.cn/raspbian/raspbian
-if [ $? -ne 0 ]; then
-input_result=1
-else
-sudo apt-get install xserver-xorg-input-evdev  2> error_output.txt
-dpkg -l | grep xserver-xorg-input-evdev > /dev/null 2>&1
-if [ $? -ne 0 ]; then
-input_result=1
-fi
-fi
-if [ $input_result -eq 1 ]; then 
-if [ $hardware_arch -eq 32 ]; then
-sudo dpkg -i -B ./xserver-xorg-input-evdev_1%3a2.10.6-1+b1_armhf.deb 2> error_output.txt
-elif [ $hardware_arch -eq 64 ]; then
-sudo dpkg -i -B ./xserver-xorg-input-evdev_1%3a2.10.6-2_arm64.deb 2> error_output.txt
-fi
-fi
-result=`cat ./error_output.txt`
-echo -e "\033[31m$result\033[0m"
-grep -q "error:" ./error_output.txt && exit
-sudo cp -rf /usr/share/X11/xorg.conf.d/10-evdev.conf /usr/share/X11/xorg.conf.d/45-evdev.conf
-#echo "reboot"
-fi
-#else
-#echo "this is not raspberrypi kernel, no need to update touch configure, reboot"
-#fi
+    local has_backup=0
+    if [[ -e $state || -L $state ]]; then
+        shopt -s dotglob nullglob
+        local entries=("$state"/*)
+        [[ -d $state && ! -L $state && ${#entries[@]} -eq 2 &&
+            -f $state/config.txt && ! -L $state/config.txt && -r $state/config.txt &&
+            -f $state/parameters && ! -L $state/parameters && -r $state/parameters ]] ||
+            fail "Unexpected contents in $state; not modifying it."
+        local metadata_pattern='^format=1
+dtoverlay=piscreen,drm,rotate=(0|90|180|270)(,swapxy)?(,invx)?(,invy)?$'
+        [[ $(< "$state/parameters") =~ $metadata_pattern ]] ||
+            fail "Unrecognized backup metadata in $state; not modifying it."
+        has_backup=1
+        if (( !dry_run )); then
+            [[ -w $state && -x $state ]] || fail "Backup directory is not writable: $state."
+        fi
+    fi
 
-sudo sync
-sudo sync
-sleep 1
-if [ $# -eq 1 ]; then
-sudo ./rotate.sh $1
-elif [ $# -gt 1 ]; then
-echo "Too many parameters"
-fi
+    local copy_options=()
+    if (( !dry_run )); then copy_options=(-p); fi
+    cp "${copy_options[@]}" -- "$config" "$work/before"
+    if (( restore )); then
+        (( has_backup )) || fail "No LCD35-show backup found at $state/config.txt."
+        cp -p -- "$state/config.txt" "$candidate"
+        cmp -- "$state/config.txt" "$candidate"
+        action=restore
+        mv -T -- "$state" "$work/backup"
+    else
+        cp "${copy_options[@]}" -- "$work/before" "$candidate"
+        render_config "$firmware" "$overlay" "$work/before" > "$candidate"
+        render_config "$firmware" "$overlay" "$candidate" > "$work/validated"
+        cmp -s -- "$candidate" "$work/validated" || fail 'Candidate configuration is not idempotent.'
+        if (( dry_run )); then
+            cat -- "$candidate"
+            exit 0
+        fi
 
-echo "reboot now"
-sudo reboot
+        printf '%s\n' 'format=1' "$overlay" > "$work/parameters"
+        if (( has_backup )); then
+            cp -p -- "$state/parameters" "$work/old-parameters"
+            action=update
+            mv -fT -- "$work/parameters" "$state/parameters"
+        else
+            mkdir -- "$work/backup"
+            cp -p -- "$work/before" "$work/backup/config.txt"
+            mv -T -- "$work/parameters" "$work/backup/parameters"
+            action=install
+            mv -T -- "$work/backup" "$state"
+        fi
+    fi
+
+    cmp -s -- "$work/before" "$config" || fail "$config changed during the operation; try again."
+    mv -fT -- "$candidate" "$config"
+    action=
+
+    if (( restore )); then
+        printf 'Restored %s to its pre-installation contents.\n' "$config"
+    else
+        printf '%s\n' "$overlay"
+        printf 'Touch overrides: swapxy=%s invx=%s invy=%s (off uses the stock overlay setting).\n' \
+            "$swapxy" "$invx" "$invy"
+        printf 'Backup: %s/config.txt\nRestore: sudo ./LCD35-show --restore\n' "$state"
+        printf '%s\n' 'After reboot, validate with:' \
+            '  dtoverlay -l' "  sudo dmesg | grep -Ei 'ili9486|ads7846'" '  ls /dev/dri'
+    fi
+    printf '%s\n' 'A reboot is required for the changes to take effect.'
+)
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    set -e
+    main /boot/firmware /etc/os-release /etc/rpi-issue /proc/device-tree/model 1 "$@"
+    for option in "$@"; do
+        case $option in --help|--dry-run) exit 0 ;; esac
+    done
+    if [[ -t 0 && -t 1 ]]; then
+        printf 'Reboot now? [y/N] '
+        if read -r reply && [[ $reply == [yY] || $reply == [yY][eE][sS] ]]; then
+            reboot || fail 'Reboot failed; reboot manually.'
+        fi
+    fi
+fi
